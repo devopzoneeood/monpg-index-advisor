@@ -1,0 +1,60 @@
+\set ON_ERROR_STOP on
+\set QUIET on
+\pset pager off
+\if :{?json}
+\else
+  \set json off
+\endif
+BEGIN READ ONLY;
+SET LOCAL search_path = pg_catalog;
+SET LOCAL statement_timeout = '10s';
+SET LOCAL lock_timeout = '1s';
+SET LOCAL TIME ZONE 'UTC';
+SELECT lower(:'json') IN ('on','off') AS valid_json_flag
+\gset
+\if :valid_json_flag
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'set json to on or off'; END $$;
+\endif
+WITH candidates AS MATERIALIZED (
+    SELECT i.indexrelid AS index_oid, i.indrelid, n.nspname AS schema_name,
+           t.relname AS table_name, x.relname AS index_name,
+           pg_relation_size(x.oid) AS bytes, s.idx_scan,
+           CASE WHEN i.indexprs IS NULL AND i.indpred IS NULL THEN
+             jsonb_build_array(x.relam, x.reloptions, i.indkey, i.indnkeyatts,
+                               i.indcollation, i.indclass, i.indoption)
+           END AS layout
+    FROM pg_index i
+    JOIN pg_class x ON x.oid = i.indexrelid
+    JOIN pg_class t ON t.oid = i.indrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = x.oid
+    WHERE x.relkind = 'i' AND t.relpersistence <> 't'
+      AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+      AND i.indisvalid AND i.indisready AND i.indislive
+      AND NOT (i.indisunique OR i.indisexclusion OR i.indisreplident OR i.indisclustered)
+      AND NOT EXISTS (SELECT FROM pg_constraint WHERE conindid = x.oid)
+      AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhrelid = x.oid)
+      AND NOT EXISTS (SELECT FROM pg_depend WHERE classid = 'pg_class'::regclass
+                      AND objid = x.oid AND deptype = 'e')
+), grouped AS (
+    SELECT indrelid, layout, array_agg(index_name ORDER BY index_name) AS names
+    FROM candidates WHERE layout IS NOT NULL GROUP BY indrelid, layout HAVING count(*) > 1
+), report AS (
+    SELECT index_oid, schema_name, table_name, index_name, bytes,
+           CASE WHEN current_setting('track_counts')::bool THEN idx_scan END AS scans,
+           CASE WHEN NOT current_setting('track_counts')::bool OR idx_scan IS NULL THEN 'unknown'
+                WHEN idx_scan = 0 THEN 'no_scans_recorded' ELSE 'scans_recorded' END AS usage,
+           COALESCE(array_remove(names,index_name), ARRAY[]::name[]) AS same_layout_as,
+           (SELECT stats_reset FROM pg_stat_database WHERE datname = current_database()) AS database_stats_reset
+    FROM candidates LEFT JOIN grouped USING (indrelid,layout)
+)
+
+\if :json
+SELECT json_build_object('sampled_at', statement_timestamp(), 'schema_version', 1,
+    'rows', COALESCE(json_agg(report ORDER BY bytes DESC, index_oid), '[]'::json)) FROM report
+\g (format=unaligned tuples_only=on)
+\else
+SELECT * FROM report ORDER BY bytes DESC, index_oid;
+\endif
+COMMIT;
